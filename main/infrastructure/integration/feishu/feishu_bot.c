@@ -1,10 +1,15 @@
 #include "feishu_bot.h"
+#include "feishu_message_event.h"
+#include "feishu_ws_frame.h"
+#include "feishu_event_parts.h"
 #include "message_bus.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
@@ -15,6 +20,8 @@
 #include "esp_crt_bundle.h"
 #include "esp_timer.h"
 #include "esp_event.h"
+#include "mbedtls/base64.h"
+#include "mbedtls/sha256.h"
 #include "nvs.h"
 #include "cJSON.h"
 
@@ -34,47 +41,13 @@ static int64_t s_token_expire_time = 0;
 static esp_websocket_client_handle_t s_ws_client = NULL;
 static TaskHandle_t s_ws_task = NULL;
 static char s_ws_url[512] = {0};
-static int s_ws_ping_interval_ms = 120000;
+static atomic_int s_ws_ping_interval_ms = 120000;
 static int s_ws_reconnect_interval_ms = 30000;
 static int s_ws_reconnect_nonce_ms = 30000;
 static int s_ws_service_id = 0;
-static bool s_ws_connected = false;
-
-static void handle_message_event(cJSON *event);
-
-#define FEISHU_DEDUP_CACHE_SIZE 64
-#define FEISHU_DEDUP_EMPTY      UINT64_MAX
-
-static uint64_t s_seen_msg_keys[FEISHU_DEDUP_CACHE_SIZE] = {
-    [0 ... FEISHU_DEDUP_CACHE_SIZE - 1] = FEISHU_DEDUP_EMPTY,
-};
-static size_t s_seen_msg_idx = 0;
-
-static uint64_t fnv1a64(const char *s)
-{
-    uint64_t h = 1469598103934665603ULL;
-    if (!s) return h;
-    while (*s) {
-        h ^= (unsigned char)(*s++);
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
-static bool dedup_check_and_record(const char *message_id)
-{
-    uint64_t key = fnv1a64(message_id);
-    if (key == FEISHU_DEDUP_EMPTY) {
-        key ^= 1ULL;
-    }
-    for (size_t i = 0; i < FEISHU_DEDUP_CACHE_SIZE; i++) {
-        if (s_seen_msg_keys[i] == FEISHU_DEDUP_EMPTY) break;
-        if (s_seen_msg_keys[i] == key) return true;
-    }
-    s_seen_msg_keys[s_seen_msg_idx] = key;
-    s_seen_msg_idx = (s_seen_msg_idx + 1) % FEISHU_DEDUP_CACHE_SIZE;
-    return false;
-}
+/* Task notification bits for a single WebSocket session. */
+#define WS_CONNECTED_BIT (1U << 0)
+#define WS_ENDED_BIT     (1U << 1)
 
 typedef struct {
     char *buf;
@@ -113,129 +86,9 @@ typedef struct {
     uint64_t log_id;
     int32_t service;
     int32_t method;
-    ws_header_t headers[16];
+    ws_header_t headers[1];
     size_t header_count;
-    const uint8_t *payload;
-    size_t payload_len;
 } ws_frame_t;
-
-static bool pb_read_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *out)
-{
-    uint64_t v = 0;
-    int shift = 0;
-    while (*pos < len && shift <= 63) {
-        uint8_t b = buf[(*pos)++];
-        v |= ((uint64_t)(b & 0x7F)) << shift;
-        if ((b & 0x80) == 0) {
-            *out = v;
-            return true;
-        }
-        shift += 7;
-    }
-    return false;
-}
-
-static bool pb_skip_field(const uint8_t *buf, size_t len, size_t *pos, uint8_t wire_type)
-{
-    uint64_t n = 0;
-    switch (wire_type) {
-        case 0:
-            return pb_read_varint(buf, len, pos, &n);
-        case 1:
-            if (*pos + 8 > len) return false;
-            *pos += 8;
-            return true;
-        case 2:
-            if (!pb_read_varint(buf, len, pos, &n)) return false;
-            if (*pos + (size_t)n > len) return false;
-            *pos += (size_t)n;
-            return true;
-        case 5:
-            if (*pos + 4 > len) return false;
-            *pos += 4;
-            return true;
-        default:
-            return false;
-    }
-}
-
-static bool pb_parse_header_msg(const uint8_t *buf, size_t len, ws_header_t *h)
-{
-    memset(h, 0, sizeof(*h));
-    size_t pos = 0;
-    while (pos < len) {
-        uint64_t tag = 0, slen = 0;
-        if (!pb_read_varint(buf, len, &pos, &tag)) return false;
-        uint32_t field = (uint32_t)(tag >> 3);
-        uint8_t wt = (uint8_t)(tag & 0x07);
-        if (wt != 2) {
-            if (!pb_skip_field(buf, len, &pos, wt)) return false;
-            continue;
-        }
-        if (!pb_read_varint(buf, len, &pos, &slen)) return false;
-        if (pos + (size_t)slen > len) return false;
-        if (field == 1) {
-            size_t n = (slen < sizeof(h->key) - 1) ? (size_t)slen : sizeof(h->key) - 1;
-            memcpy(h->key, buf + pos, n);
-            h->key[n] = '\0';
-        } else if (field == 2) {
-            size_t n = (slen < sizeof(h->value) - 1) ? (size_t)slen : sizeof(h->value) - 1;
-            memcpy(h->value, buf + pos, n);
-            h->value[n] = '\0';
-        }
-        pos += (size_t)slen;
-    }
-    return true;
-}
-
-static bool pb_parse_frame(const uint8_t *buf, size_t len, ws_frame_t *f)
-{
-    memset(f, 0, sizeof(*f));
-    size_t pos = 0;
-    while (pos < len) {
-        uint64_t tag = 0, v = 0, blen = 0;
-        if (!pb_read_varint(buf, len, &pos, &tag)) return false;
-        uint32_t field = (uint32_t)(tag >> 3);
-        uint8_t wt = (uint8_t)(tag & 0x07);
-        if (field == 1 && wt == 0) {
-            if (!pb_read_varint(buf, len, &pos, &f->seq_id)) return false;
-        } else if (field == 2 && wt == 0) {
-            if (!pb_read_varint(buf, len, &pos, &f->log_id)) return false;
-        } else if (field == 3 && wt == 0) {
-            if (!pb_read_varint(buf, len, &pos, &v)) return false;
-            f->service = (int32_t)v;
-        } else if (field == 4 && wt == 0) {
-            if (!pb_read_varint(buf, len, &pos, &v)) return false;
-            f->method = (int32_t)v;
-        } else if (field == 5 && wt == 2) {
-            if (!pb_read_varint(buf, len, &pos, &blen)) return false;
-            if (pos + (size_t)blen > len) return false;
-            if (f->header_count < 16) {
-                pb_parse_header_msg(buf + pos, (size_t)blen, &f->headers[f->header_count++]);
-            }
-            pos += (size_t)blen;
-        } else if (field == 8 && wt == 2) {
-            if (!pb_read_varint(buf, len, &pos, &blen)) return false;
-            if (pos + (size_t)blen > len) return false;
-            f->payload = buf + pos;
-            f->payload_len = (size_t)blen;
-            pos += (size_t)blen;
-        } else {
-            if (!pb_skip_field(buf, len, &pos, wt)) return false;
-        }
-    }
-    return true;
-}
-
-static const char *frame_header_value(const ws_frame_t *f, const char *key)
-{
-    for (size_t i = 0; i < f->header_count; i++) {
-        if (strcmp(f->headers[i].key, key) == 0) {
-            return f->headers[i].value;
-        }
-    }
-    return NULL;
-}
 
 static bool pb_write_varint(uint8_t *buf, size_t cap, size_t *pos, uint64_t value)
 {
@@ -258,7 +111,7 @@ static bool pb_write_bytes(uint8_t *buf, size_t cap, size_t *pos, uint32_t field
 {
     if (!pb_write_tag(buf, cap, pos, field, 2)) return false;
     if (!pb_write_varint(buf, cap, pos, len)) return false;
-    if (*pos + len > cap) return false;
+    if (len > cap - *pos) return false;
     memcpy(buf + *pos, data, len);
     *pos += len;
     return true;
@@ -278,7 +131,7 @@ static bool ws_encode_header(uint8_t *dst, size_t cap, size_t *out_len, const ch
     return true;
 }
 
-static int ws_send_frame(const ws_frame_t *f, const uint8_t *payload, size_t payload_len, int timeout_ms)
+static int ws_send_frame(const ws_frame_t *f, const uint8_t *payload, size_t payload_len, TickType_t timeout)
 {
     const size_t out_cap = 2048;
     uint8_t *out = heap_caps_malloc(out_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -298,9 +151,9 @@ static int ws_send_frame(const ws_frame_t *f, const uint8_t *payload, size_t pay
     if (payload && payload_len > 0) {
         if (!pb_write_bytes(out, out_cap, &pos, 8, payload, payload_len)) { free(out); return -1; }
     }
-    int ret = esp_websocket_client_send_bin(s_ws_client, (const char *)out, pos, timeout_ms);
+    int ret = esp_websocket_client_send_bin(s_ws_client, (const char *)out, pos, timeout);
     free(out);
-    return ret;
+    return ret == (int)pos ? ret : -1;
 }
 
 static esp_err_t feishu_get_tenant_token(void)
@@ -524,34 +377,21 @@ static esp_err_t feishu_pull_ws_config(void)
     return ESP_OK;
 }
 
-static void feishu_process_ws_event_json(const char *json, size_t len)
+static bool enqueue_user_message(const char *payload)
 {
-    cJSON *root = cJSON_ParseWithLength(json, len);
-    if (!root) return;
-    cJSON *event = cJSON_GetObjectItem(root, "event");
-    cJSON *header = cJSON_GetObjectItem(root, "header");
-    if (event && header) {
-        cJSON *event_type = cJSON_GetObjectItem(header, "event_type");
-        if (event_type && cJSON_IsString(event_type) && strcmp(event_type->valuestring, "im.message.receive_v1") == 0) {
-            handle_message_event(event);
-        }
-    } else if (event) {
-        handle_message_event(event);
-    }
-    cJSON_Delete(root);
+    return msg_bus_publish(MSG_TYPE_USER_INPUT, payload, 0) == ESP_OK;
 }
 
 static void feishu_handle_ws_frame(const uint8_t *buf, size_t len)
 {
-    ws_frame_t frame = {0};
-    if (!pb_parse_frame(buf, len, &frame)) {
+    feishu_ws_frame_t frame;
+    if (!feishu_ws_parse_frame(buf, len, &frame)) {
         ESP_LOGW(TAG, "WS frame parse failed");
         return;
     }
 
-    const char *type = frame_header_value(&frame, "type");
     if (frame.method == 0) {
-        if (type && strcmp(type, "pong") == 0 && frame.payload && frame.payload_len > 0) {
+        if (frame.type == FEISHU_WS_PONG && frame.payload && frame.payload_len > 0) {
             cJSON *cfg = cJSON_ParseWithLength((const char *)frame.payload, frame.payload_len);
             if (cfg) {
                 cJSON *pi = cJSON_GetObjectItem(cfg, "PingInterval");
@@ -561,29 +401,57 @@ static void feishu_handle_ws_frame(const uint8_t *buf, size_t len)
         }
         return;
     }
-    if (!type || strcmp(type, "event") != 0) return;
+    if (frame.method != 1 || frame.type != FEISHU_WS_EVENT) return;
     if (!frame.payload || frame.payload_len == 0) return;
 
-    feishu_process_ws_event_json((const char *)frame.payload, frame.payload_len);
+    const uint8_t *payload = frame.payload;
+    size_t payload_len = frame.payload_len;
+    uint8_t *joined = NULL;
+    feishu_parts_result_t parts = FEISHU_PARTS_COMPLETE;
+    if (frame.sum > 1) {
+        parts = feishu_event_parts_add(frame.message_id, frame.message_id_len, frame.sum, frame.seq,
+                                       payload, payload_len, esp_timer_get_time() / 1000,
+                                       &joined, &payload_len);
+        if (parts == FEISHU_PARTS_PENDING) return;
+        payload = joined;
+    }
 
-    char ack[32];
-    int ack_len = snprintf(ack, sizeof(ack), "{\"code\":200}");
-    ws_frame_t resp = frame;
-    ws_send_frame(&resp, (const uint8_t *)ack, (size_t)ack_len, 1000);
+    int code = 200;
+    if (parts == FEISHU_PARTS_COMPLETE) {
+        code = feishu_message_event_handle((const char *)payload, payload_len, enqueue_user_message);
+    } else if (parts == FEISHU_PARTS_BUSY) {
+        code = 500;
+    } else {
+        ESP_LOGW(TAG, "Ignoring invalid Feishu event fragments");
+    }
+    free(joined);
+
+    size_t ack_len;
+    uint8_t *ack = feishu_ws_build_ack(&frame, code == 200, &ack_len);
+    if (!ack || esp_websocket_client_send_bin(s_ws_client, (const char *)ack, (int)ack_len,
+                                              pdMS_TO_TICKS(1000)) != (int)ack_len) {
+        ESP_LOGW(TAG, "Could not acknowledge Feishu event");
+    }
+    free(ack);
 }
 
 static void feishu_ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
 {
-    (void)arg;
+    TaskHandle_t owner = (TaskHandle_t)arg;
     (void)base;
     esp_websocket_event_data_t *e = (esp_websocket_event_data_t *)event_data;
     static uint8_t *rx_buf = NULL;
     static size_t rx_cap = 0;
     if (event_id == WEBSOCKET_EVENT_CONNECTED) {
-        s_ws_connected = true;
+        feishu_event_parts_clear();
+        xTaskNotify(owner, WS_CONNECTED_BIT, eSetBits);
         ESP_LOGI(TAG, "Feishu WS connected");
-    } else if (event_id == WEBSOCKET_EVENT_DISCONNECTED) {
-        s_ws_connected = false;
+    } else if (event_id == WEBSOCKET_EVENT_DISCONNECTED || event_id == WEBSOCKET_EVENT_CLOSED) {
+        feishu_event_parts_clear();
+        free(rx_buf);
+        rx_buf = NULL;
+        rx_cap = 0;
+        xTaskNotify(owner, WS_ENDED_BIT, eSetBits);
         ESP_LOGW(TAG, "Feishu WS disconnected");
     } else if (event_id == WEBSOCKET_EVENT_DATA) {
         if (e->op_code != WS_TRANSPORT_OPCODES_BINARY) return;
@@ -606,9 +474,38 @@ static void feishu_ws_event_handler(void *arg, esp_event_base_t base, int32_t ev
     }
 }
 
+static void feishu_wait_ws_session(void)
+{
+    uint32_t events = 0;
+    /* start() only launches the client task. Give DNS, TLS and the upgrade time to finish. */
+    if (!xTaskNotifyWait(0, UINT32_MAX, &events, pdMS_TO_TICKS(30000))) {
+        ESP_LOGW(TAG, "Feishu WS handshake timed out");
+        return;
+    }
+    int64_t last_ping_ms = esp_timer_get_time() / 1000;
+    while (!(events & WS_ENDED_BIT)) {
+        if (xTaskNotifyWait(0, UINT32_MAX, &events, pdMS_TO_TICKS(200)) == pdTRUE) {
+            continue;
+        }
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        int interval_ms = atomic_load(&s_ws_ping_interval_ms);
+        if (now_ms - last_ping_ms < (interval_ms > 0 ? interval_ms : 120000)) {
+            continue;
+        }
+        ws_frame_t ping = {
+            .service = s_ws_service_id,
+            .headers = {{.key = "type", .value = "ping"}},
+            .header_count = 1,
+        };
+        ws_send_frame(&ping, NULL, 0, pdMS_TO_TICKS(1000));
+        last_ping_ms = now_ms;
+    }
+}
+
 static void feishu_ws_task(void *arg)
 {
     (void)arg;
+    TaskHandle_t owner = xTaskGetCurrentTaskHandle();
     while (1) {
         if (feishu_pull_ws_config() != ESP_OK) {
             vTaskDelay(pdMS_TO_TICKS(5000));
@@ -630,122 +527,22 @@ static void feishu_ws_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
-        esp_websocket_register_events(s_ws_client, WEBSOCKET_EVENT_ANY, feishu_ws_event_handler, NULL);
-        esp_websocket_client_start(s_ws_client);
-
-        int64_t last_ping = 0;
-        while (s_ws_client) {
-            if (s_ws_connected) {
-                int64_t now = esp_timer_get_time() / 1000;
-                if (now - last_ping >= s_ws_ping_interval_ms) {
-                    ws_frame_t ping = {0};
-                    ping.seq_id = 0;
-                    ping.log_id = 0;
-                    ping.service = s_ws_service_id;
-                    ping.method = 0;
-                    ping.header_count = 1;
-                    strncpy(ping.headers[0].key, "type", sizeof(ping.headers[0].key) - 1);
-                    strncpy(ping.headers[0].value, "ping", sizeof(ping.headers[0].value) - 1);
-                    ws_send_frame(&ping, NULL, 0, 1000);
-                    last_ping = now;
-                }
-            }
-            if (!esp_websocket_client_is_connected(s_ws_client) && !s_ws_connected) {
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(200));
+        uint32_t stale_events;
+        xTaskNotifyWait(0, UINT32_MAX, &stale_events, 0);
+        esp_err_t err = esp_websocket_register_events(s_ws_client, WEBSOCKET_EVENT_ANY, feishu_ws_event_handler, owner);
+        if (err == ESP_OK) {
+            err = esp_websocket_client_start(s_ws_client);
         }
-
-        esp_websocket_client_stop(s_ws_client);
+        if (err == ESP_OK) {
+            feishu_wait_ws_session();
+        } else {
+            ESP_LOGW(TAG, "Feishu WS start failed: %s", esp_err_to_name(err));
+        }
         esp_websocket_client_destroy(s_ws_client);
         s_ws_client = NULL;
-        s_ws_connected = false;
-        vTaskDelay(pdMS_TO_TICKS(3000));
+        int backoff_ms = s_ws_reconnect_interval_ms > 0 ? s_ws_reconnect_interval_ms : 3000;
+        vTaskDelay(pdMS_TO_TICKS(backoff_ms));
     }
-}
-
-static void handle_message_event(cJSON *event)
-{
-    cJSON *message = cJSON_GetObjectItem(event, "message");
-    if (!message) return;
-
-    cJSON *message_id_j = cJSON_GetObjectItem(message, "message_id");
-    cJSON *chat_id_j = cJSON_GetObjectItem(message, "chat_id");
-    cJSON *chat_type_j = cJSON_GetObjectItem(message, "chat_type");
-    cJSON *msg_type_j = cJSON_GetObjectItem(message, "message_type");
-    cJSON *content_j = cJSON_GetObjectItem(message, "content");
-
-    if (!chat_id_j || !cJSON_IsString(chat_id_j)) return;
-    if (!content_j || !cJSON_IsString(content_j)) return;
-
-    const char *message_id = cJSON_IsString(message_id_j) ? message_id_j->valuestring : "";
-    const char *chat_id = chat_id_j->valuestring;
-    const char *chat_type = cJSON_IsString(chat_type_j) ? chat_type_j->valuestring : "p2p";
-    const char *msg_type = cJSON_IsString(msg_type_j) ? msg_type_j->valuestring : "text";
-
-    if (message_id[0] && dedup_check_and_record(message_id)) {
-        ESP_LOGD(TAG, "Duplicate message %s, skipping", message_id);
-        return;
-    }
-
-    if (strcmp(msg_type, "text") != 0) {
-        ESP_LOGI(TAG, "Ignoring non-text message type: %s", msg_type);
-        return;
-    }
-
-    cJSON *content_obj = cJSON_Parse(content_j->valuestring);
-    if (!content_obj) {
-        ESP_LOGW(TAG, "Failed to parse message content JSON");
-        return;
-    }
-
-    cJSON *text_j = cJSON_GetObjectItem(content_obj, "text");
-    if (!text_j || !cJSON_IsString(text_j)) {
-        cJSON_Delete(content_obj);
-        return;
-    }
-
-    const char *text = text_j->valuestring;
-    const char *cleaned = text;
-    if (strncmp(cleaned, "@_user_1 ", 9) == 0) {
-        cleaned += 9;
-    }
-    while (*cleaned == ' ' || *cleaned == '\n') cleaned++;
-
-    if (cleaned[0] == '\0') {
-        cJSON_Delete(content_obj);
-        return;
-    }
-
-    const char *sender_id = "";
-    cJSON *sender = cJSON_GetObjectItem(event, "sender");
-    if (sender) {
-        cJSON *sender_id_obj = cJSON_GetObjectItem(sender, "sender_id");
-        if (sender_id_obj) {
-            cJSON *open_id = cJSON_GetObjectItem(sender_id_obj, "open_id");
-            if (open_id && cJSON_IsString(open_id)) {
-                sender_id = open_id->valuestring;
-            }
-        }
-    }
-
-    ESP_LOGI(TAG, "Message from %s in %s(%s): %.60s%s", sender_id, chat_id, chat_type, cleaned, strlen(cleaned) > 60 ? "..." : "");
-
-    cJSON *bus_msg = cJSON_CreateObject();
-    cJSON_AddStringToObject(bus_msg, "text", cleaned);
-    cJSON_AddStringToObject(bus_msg, "chat_id", chat_id);
-    if (message_id[0]) {
-        cJSON_AddStringToObject(bus_msg, "message_id", message_id);
-    }
-    cJSON_AddStringToObject(bus_msg, "channel", "feishu");
-    char *bus_str = cJSON_PrintUnformatted(bus_msg);
-    cJSON_Delete(bus_msg);
-    if (bus_str) {
-        msg_bus_publish(MSG_TYPE_USER_INPUT, bus_str, 1000);
-        free(bus_str);
-    }
-
-    cJSON_Delete(content_obj);
 }
 
 esp_err_t feishu_bot_init(void)
@@ -886,29 +683,49 @@ esp_err_t feishu_send_message(const char *chat_id, const char *text)
 
 esp_err_t feishu_reply_message(const char *message_id, const char *text)
 {
+    if (!message_id || !message_id[0] || !text) {
+        return ESP_ERR_INVALID_ARG;
+    }
     if (s_app_id[0] == '\0' || s_app_secret[0] == '\0') {
         return ESP_ERR_INVALID_STATE;
     }
 
-    char url[256];
-    snprintf(url, sizeof(url), FEISHU_REPLY_MSG_URL, message_id);
+    // One logical reply per source message. The API accepts up to 50 characters
+    // and suppresses duplicate requests with the same uuid for one hour.
+    unsigned char digest[32];
+    unsigned char uuid[45]; // Base64 of the full SHA-256 digest plus NUL
+    size_t uuid_len;
+    if (mbedtls_sha256((const unsigned char *)message_id, strlen(message_id), digest, 0) != 0 ||
+        mbedtls_base64_encode(uuid, sizeof(uuid), &uuid_len, digest, sizeof(digest)) != 0) {
+        return ESP_FAIL;
+    }
 
     cJSON *content = cJSON_CreateObject();
-    cJSON_AddStringToObject(content, "text", text);
-    char *content_str = cJSON_PrintUnformatted(content);
+    char *content_str = NULL;
+    if (content && cJSON_AddStringToObject(content, "text", text)) {
+        content_str = cJSON_PrintUnformatted(content);
+    }
     cJSON_Delete(content);
     if (!content_str) return ESP_ERR_NO_MEM;
 
     cJSON *body = cJSON_CreateObject();
-    cJSON_AddStringToObject(body, "msg_type", "text");
-    cJSON_AddStringToObject(body, "content", content_str);
+    char *json_str = NULL;
+    if (body && cJSON_AddStringToObject(body, "msg_type", "text") &&
+        cJSON_AddStringToObject(body, "content", content_str) &&
+        cJSON_AddStringToObject(body, "uuid", (const char *)uuid)) {
+        json_str = cJSON_PrintUnformatted(body);
+    }
     free(content_str);
-
-    char *json_str = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
     if (!json_str) return ESP_ERR_NO_MEM;
 
+    char *url = NULL;
+    if (asprintf(&url, FEISHU_REPLY_MSG_URL, message_id) < 0) {
+        free(json_str);
+        return ESP_ERR_NO_MEM;
+    }
     char *resp = feishu_api_call(url, "POST", json_str);
+    free(url);
     free(json_str);
 
     esp_err_t ret = ESP_FAIL;
@@ -916,11 +733,13 @@ esp_err_t feishu_reply_message(const char *message_id, const char *text)
         cJSON *root = cJSON_Parse(resp);
         if (root) {
             cJSON *code_j = cJSON_GetObjectItem(root, "code");
-            if (code_j && code_j->valueint == 0) {
+            if (cJSON_IsNumber(code_j) && code_j->valuedouble == 0) {
                 ret = ESP_OK;
             } else {
                 cJSON *msg = cJSON_GetObjectItem(root, "msg");
-                ESP_LOGW(TAG, "Reply failed: code=%d, msg=%s", code_j ? code_j->valueint : -1, msg ? msg->valuestring : "unknown");
+                ESP_LOGW(TAG, "Reply failed: code=%d, msg=%s",
+                         cJSON_IsNumber(code_j) ? code_j->valueint : -1,
+                         cJSON_IsString(msg) ? msg->valuestring : "unknown");
             }
             cJSON_Delete(root);
         }
